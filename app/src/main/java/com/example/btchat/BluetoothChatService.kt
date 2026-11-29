@@ -28,7 +28,8 @@ class BluetoothChatService(
         fun onStateChanged(state: ConnState)
         fun onMessageReceived(text: String)
         fun onMessageSent(text: String)
-        fun onConnectedTo(deviceName: String)
+        /** Called once the ECDH key exchange succeeds and the channel is encrypted. */
+        fun onConnectedTo(deviceName: String, safetyNumber: String)
         fun onError(message: String)
     }
 
@@ -94,9 +95,11 @@ class BluetoothChatService(
         acceptThread?.cancel(); acceptThread = null
         connectThread?.cancel(); connectThread = null
         connectedThread?.cancel()
-        connectedThread = ConnectedThread(socket).also { it.start() }
+        // connState flips to CONNECTED right away (so UI reflects "socket is up"),
+        // but listener.onConnectedTo() is only fired once ConnectedThread finishes
+        // the ECDH handshake below — that's when the channel is actually encrypted.
+        connectedThread = ConnectedThread(socket, remoteName).also { it.start() }
         connState = ConnState.CONNECTED
-        mainHandler.post { listener.onConnectedTo(remoteName) }
     }
 
     /** Server role: waits for an incoming RFCOMM connection. */
@@ -167,12 +170,34 @@ class BluetoothChatService(
         }
     }
 
-    /** Active connection: reads incoming text lines and writes outgoing ones. */
-    private inner class ConnectedThread(private val socket: BluetoothSocket) : Thread() {
+    /**
+     * Active connection: first performs an ECDH handshake to derive a shared
+     * AES key (see [CryptoSession]), then reads/writes encrypted text lines
+     * over the socket. Plaintext never touches the Bluetooth radio.
+     */
+    private inner class ConnectedThread(
+        private val socket: BluetoothSocket,
+        private val remoteName: String
+    ) : Thread() {
         private val input: InputStream = socket.inputStream
         private val output: OutputStream = socket.outputStream
 
+        @Volatile private var crypto: CryptoSession? = null
+
         override fun run() {
+            val session = try {
+                CryptoSession.performHandshake(input, output)
+            } catch (e: Exception) {
+                mainHandler.post {
+                    listener.onError("Не удалось установить защищённое соединение: ${e.message}")
+                }
+                try { socket.close() } catch (_: IOException) {}
+                mainHandler.post { startListening() }
+                return
+            }
+            crypto = session
+            mainHandler.post { listener.onConnectedTo(remoteName, session.safetyNumber()) }
+
             val buffer = ByteArray(4096)
             val acc = StringBuilder()
             while (true) {
@@ -189,19 +214,29 @@ class BluetoothChatService(
                 while (acc.indexOf("\n").also { newlineIndex = it } >= 0) {
                     val line = acc.substring(0, newlineIndex)
                     acc.delete(0, newlineIndex + 1)
-                    if (line.isNotEmpty()) {
-                        mainHandler.post { listener.onMessageReceived(line) }
+                    if (line.isEmpty()) continue
+                    val plainText = try {
+                        session.decryptFromLine(line)
+                    } catch (e: Exception) {
+                        mainHandler.post { listener.onError("Повреждённое сообщение — пропущено") }
+                        continue
                     }
+                    mainHandler.post { listener.onMessageReceived(plainText) }
                 }
             }
         }
 
         fun write(text: String) {
+            val session = crypto ?: run {
+                mainHandler.post { listener.onError("Защищённый канал ещё устанавливается, подождите") }
+                return
+            }
             try {
-                output.write((text + "\n").toByteArray(Charsets.UTF_8))
+                val line = session.encryptToLine(text)
+                output.write((line + "\n").toByteArray(Charsets.UTF_8))
                 output.flush()
                 mainHandler.post { listener.onMessageSent(text) }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 mainHandler.post { listener.onError("Не удалось отправить: ${e.message}") }
             }
         }

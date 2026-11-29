@@ -85,13 +85,15 @@ class ChatActivity : AppCompatActivity(), BluetoothChatService.Listener {
         when (state) {
             BluetoothChatService.ConnState.LISTENING -> chatTitle.text = "Ожидание подключения…"
             BluetoothChatService.ConnState.CONNECTING -> chatTitle.text = "Подключение…"
-            BluetoothChatService.ConnState.CONNECTED -> {} // title set in onConnectedTo
+            BluetoothChatService.ConnState.CONNECTED -> chatTitle.text = "Соединено, устанавливаю шифрование…"
             BluetoothChatService.ConnState.NONE -> {}
         }
     }
 
-    override fun onConnectedTo(deviceName: String) {
-        chatTitle.text = "Чат с $deviceName"
+    override fun onConnectedTo(deviceName: String, safetyNumber: String) {
+        chatTitle.text = "🔒 $deviceName · код: $safetyNumber"
+        appendLine("— Канал зашифрован (AES-256). Код безопасности: $safetyNumber —")
+        appendLine("Сверьте этот код с собеседником вслух или в сообщении — если цифры совпадают, подключение не перехвачено.")
     }
 
     override fun onMessageReceived(text: String) {
