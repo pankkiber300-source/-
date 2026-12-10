@@ -1,0 +1,415 @@
+package com.xgdt.dx12.lod;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HashMap;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+/**
+ * 体素网格化器的离线测试。
+ *
+ * <p>核心要验证的是「3D」这件事本身：高度场只能把一列画成一个实心方块，而这里必须
+ * 画出屋顶、屋顶下方的空气、以及地面。下面的「小房子」用例把这三层都摆出来，逐个
+ * 平面数面片。
+ */
+class LodVoxelMesherTest {
+
+    /** 主世界：minY = -64、总高 384。用真实的 minY 才能测出「绝对 y / 区块内 y」混用。 */
+    private static final int MIN_Y = -64;
+    private static final int HEIGHT = 384;
+
+    /** 一个小方块集合 → VoxelChunk 的简易构造器。 */
+    private static final class Builder {
+        private final Map<Integer, Integer> cells = new HashMap<>();
+        private final Map<Integer, String> cellNames = new HashMap<>();
+        private int topY = MIN_Y;
+
+        Builder put(int x, int y, int z, int rgb) {
+            return put(x, y, z, rgb, "minecraft:stone");
+        }
+
+        Builder put(int x, int y, int z, int rgb, String blockName) {
+            int key = ((y - MIN_Y) * 16 + z) * 16 + x;
+            this.cells.put(key, rgb);
+            this.cellNames.put(key, blockName);
+            this.topY = Math.max(this.topY, y);
+            return this;
+        }
+
+        LodRegionCache.VoxelChunk build() {
+            short[] blocks = new short[16 * 16 * HEIGHT];
+            // 先收集所有不重复的 (rgb, name) 对
+            Map<String, Integer> unique = new HashMap<>();
+            int next = 1;
+            for (int key : this.cells.keySet()) {
+                int rgb = this.cells.get(key);
+                String name = this.cellNames.get(key);
+                String compoundKey = rgb + "\0" + name;
+                if (!unique.containsKey(compoundKey)) {
+                    unique.put(compoundKey, next++);
+                }
+            }
+            int paletteSize = next;
+            int[] palette = new int[paletteSize];
+            String[] paletteNames = new String[paletteSize];
+            palette[0] = -1;
+            paletteNames[0] = null;
+            // 必须写回到 unique 里分配的同一个下标：HashMap 的迭代顺序和分配顺序
+            // 不一定一致，按顺序再填一遍会把不同方块的颜色/名字错位。
+            for (Map.Entry<String, Integer> entry : unique.entrySet()) {
+                int idx = entry.getValue();
+                int rgb = Integer.parseInt(entry.getKey().split("\0")[0]);
+                String name = entry.getKey().split("\0")[1];
+                palette[idx] = rgb;
+                paletteNames[idx] = name;
+            }
+            for (int key : this.cells.keySet()) {
+                int rgb = this.cells.get(key);
+                String name = this.cellNames.get(key);
+                int paletteIdx = unique.get(rgb + "\0" + name);
+                blocks[key] = (short) paletteIdx;
+            }
+            return new LodRegionCache.VoxelChunk(MIN_Y, HEIGHT, this.topY,
+                palette, paletteNames, blocks);
+        }
+    }
+
+    /** 面片在某个水平面上的数量：四个顶点的 y 都等于 {@code planeY}。 */
+    private static int facesOnPlane(LodVoxelMesher.Mesh mesh, float planeY) {
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        int count = 0;
+        for (int face = 0; face < mesh.faces(); face++) {
+            boolean flat = true;
+            for (int corner = 0; corner < 4; corner++) {
+                int offset = (face * 4 + corner) * LodVoxelMesher.VERTEX_STRIDE;
+                if (Math.abs(buffer.getFloat(offset + 4) - planeY) > 1.0e-4f) {
+                    flat = false;
+                    break;
+                }
+            }
+            if (flat) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int alphaOfFirstVertex(LodVoxelMesher.Mesh mesh) {
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        return (buffer.getInt(12) >>> 24) & 0xFF;
+    }
+
+    /**
+     * 给区块源接一个固定的邻居边界颜色，模拟 Voxy 的 acquireNeighborData：
+     * 边界外是空气时边界面必须保留，是实心时才剔除。
+     */
+    private static LodVoxelMesher.VoxelSource bordered(LodVoxelMesher.VoxelSource inner,
+                                                       int borderRgb) {
+        return new LodVoxelMesher.VoxelSource() {
+            @Override
+            public int minY() {
+                return inner.minY();
+            }
+
+            @Override
+            public int height() {
+                return inner.height();
+            }
+
+            @Override
+            public int topY() {
+                return inner.topY();
+            }
+
+            @Override
+            public int color(int x, int y, int z) {
+                return inner.color(x, y, z);
+            }
+
+            @Override
+            public String blockName(int x, int y, int z) {
+                return inner.blockName(x, y, z);
+            }
+
+            @Override
+            public int borderColor(int x, int y, int z) {
+                return borderRgb;
+            }
+
+            @Override
+            public String borderName(int x, int y, int z) {
+                return borderRgb < 0 ? null : "minecraft:stone";
+            }
+        };
+    }
+
+    @Test
+    void boundaryWallIsKeptWhenNeighborIsAir() {
+        // 贴着区块 x=0 边界的孤立方块：邻居是空气时，朝外的西面必须画出来。
+        // 旧实现「水平越界=实心」会把它整片剔掉，城市里贴区块边界的墙就只剩楼板。
+        LodRegionCache.VoxelChunk chunk = new Builder().put(0, 64, 5, 0x808080).build();
+        LodVoxelMesher.Mesh air = LodVoxelMesher.mesh(
+            bordered(chunk, -1), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(6, air.faces(), "邻居是空气时，边界墙必须保留");
+
+        LodVoxelMesher.Mesh solid = LodVoxelMesher.mesh(
+            bordered(chunk, 0x808080), 16, 0, 0, 0, 0, 0, null);
+        // 不同 LOD 档位的相邻网格是分开建的，粗档位 cell 顶面比细档位实际顶面更高，
+        // 所以即使邻居格“实心”边界侧壁也要发出来填缝，否则接缝会露出虚空竖缝。
+        assertEquals(6, solid.faces(), "邻居是实心时边界墙也必须保留（填 LOD 接缝）");
+    }
+
+    @Test
+    void singleBlockEmitsSixFaces() {
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder().put(5, 64, 5, 0x808080).build(), 0, 0, 0, 0, 0);
+        assertEquals(6, mesh.faces(), "一个孤立方块应该有 6 个面");
+        assertEquals(24, mesh.vertices().length / LodVoxelMesher.VERTEX_STRIDE);
+    }
+
+    @Test
+    void solidCubeCullsInteriorFaces() {
+        Builder builder = new Builder();
+        for (int y = 64; y < 66; y++) {
+            for (int z = 5; z < 7; z++) {
+                for (int x = 5; x < 7; x++) {
+                    builder.put(x, y, z, 0x808080);
+                }
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        // 2×2×2 实心：内部的 12 个面必须被剔除；外壳每个方向贪心合并成 1 片
+        assertEquals(6, mesh.faces(), "实心立方体只该有外壳，且每面合并成 1 片");
+        assertEquals(24, mesh.vertices().length / LodVoxelMesher.VERTEX_STRIDE);
+    }
+
+    @Test
+    void hollowHouseKeepsRoofAirAndGround() {
+        // 地面 5×5 @ y=63
+        // 墙   y=64..65，只有外圈（中间 3×3 是空气）
+        // 屋顶 5×5 @ y=66
+        Builder builder = new Builder();
+        for (int z = 5; z < 10; z++) {
+            for (int x = 5; x < 10; x++) {
+                builder.put(x, 63, z, 0x7A5A3A);          // 地面
+                builder.put(x, 66, z, 0xB03A2E);          // 屋顶
+            }
+        }
+        for (int y = 64; y < 66; y++) {
+            for (int z = 5; z < 10; z++) {
+                for (int x = 5; x < 10; x++) {
+                    boolean ring = x == 5 || x == 9 || z == 5 || z == 9;
+                    if (ring) {
+                        builder.put(x, y, z, 0xD8C8A8);   // 墙
+                    }
+                }
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+
+        // 屋顶顶面 5×5 同材质，贪心合并成 1 片
+        assertEquals(1, facesOnPlane(mesh, 67.0f), "屋顶顶面应合并成 1 片");
+        // 屋顶底面只出现在中间 3×3 的架空处 —— 高度场做不到这一点
+        assertEquals(1, facesOnPlane(mesh, 66.0f), "屋顶底面（架空处）应合并成 1 片");
+        // 地面顶面同样只在中间 3×3 露出来
+        assertEquals(1, facesOnPlane(mesh, 64.0f), "地面顶面（墙内）应合并成 1 片");
+        // 地面底面
+        assertEquals(1, facesOnPlane(mesh, 63.0f), "地面底面应合并成 1 片");
+        // 两层墙之间不该出现任何水平面
+        assertEquals(0, facesOnPlane(mesh, 65.0f), "两层墙之间不该有水平面");
+        // 总面数：地面 6 + 墙 8 + 屋顶 6 = 20
+        assertEquals(20, mesh.faces(), "小房子总面数");
+    }
+
+    @Test
+    void waterIsMarkedInAlpha() {
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder().put(5, 64, 5, water).build(), 0, 0, 0, 0, 0);
+        // 水现在单独成一层：只发一个水面顶面，走透明段（alpha=0 是水体标记）。
+        assertEquals(1, mesh.faces(), "单个水方块只应该有一个水面顶面");
+        assertEquals(0, mesh.opaqueFaces(), "水不应进不透明段（要半透明看到海床）");
+        assertEquals(0, alphaOfFirstVertex(mesh), "水体顶点的 alpha 标记应为 0");
+    }
+
+    @Test
+    void sunkenFloorUnderThinObjectIsNotPruned() {
+        // 城市里常见：一块比四周低的地面（街道/天井/高架旁），中心柱子上方还有
+        // 树/路灯/桥面。旧剪枝只看「四邻最高点高出 16 格」，会把这块地面的顶面
+        // 整片剪掉，从高处看就是一块透到天空的虚空洞。正上方是空气的格子不能被剪。
+        Builder builder = new Builder();
+        // 只在正中心放一块低处地面，避免四周地面的顶面干扰断言。
+        builder.put(2, 63, 2, 0x808080);
+        // 四邻各立一根 80 格高的柱子，让 minTop = 80，满足「高出 16 格」的旧条件。
+        builder.put(1, 80, 2, 0x808080);
+        builder.put(3, 80, 2, 0x808080);
+        builder.put(2, 80, 1, 0x808080);
+        builder.put(2, 80, 3, 0x808080);
+        // 中心地面上方 90 格还有一根细柱（树/路灯），把 ownTop 抬到 90。
+        builder.put(2, 90, 2, 0x808080);
+
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(facesOnPlane(mesh, 64.0f) >= 1,
+            "低处地面正上方是空气，顶面不能被剪掉，否则会透到天空");
+    }
+
+    @Test
+    void waterSurfaceRendersOverMeshedSeabed() {
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 63, z, 0x808080); // 海床
+                builder.put(x, 64, z, water);    // 水
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(mesh.opaqueFaces() >= 1, "海床必须进网格，否则半透明水面会透到天空");
+        assertTrue(mesh.faces() > mesh.opaqueFaces(), "水面应单独走透明段");
+    }
+
+    @Test
+    void waterSurfaceIsEmittedUnderOverhang() {
+        // 看台/码头/桥这种悬空结构：最高实心方块在 y=100，水面在 y=64（间隔 36 格，
+        // 超过旧的 16 格扫描深度）。旧实现扫到第一块实心后 16 格就停，水面永远
+        // 找不到，结构下方直接透出天空，看起来像一块虚空洞。
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 100, z, 0x808080); // 悬空结构
+                builder.put(x, 64, z, water);     // 结构下方的水
+                builder.put(x, 63, z, 0x808080);  // 海床
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(mesh.opaqueFaces() >= 1, "结构要进网格");
+        assertTrue(mesh.glassFaces() >= 1, "悬空结构下方必须补出水面，否则能直接看到天空");
+        assertTrue(facesOnPlane(mesh, 65.0f) >= 1, "水面应画在水方块顶面 y=65");
+    }
+
+    @Test
+    void undergroundWaterIsNotEmittedAsSurface() {
+        // 地下含水层上方是实心方块，不能当成水面在洞里铺一层蓝面。
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 70, z, 0x808080); // 地表
+                builder.put(x, 65, z, 0x808080); // 含水层上方的实心顶
+                builder.put(x, 64, z, water);    // 被石头包住的水
+                builder.put(x, 63, z, 0x808080);
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertEquals(0, mesh.glassFaces(), "地下含水层不应被当成水面发出来");
+    }
+
+    @Test
+    void greedyMergesFlatSurfaceIntoOneQuad() {
+        // 16×16 同材质平板：顶/底各 1 片，外加四条边界侧壁（填 LOD 档位接缝），
+        // 所以是 6 片。等高相邻区块的那面墙埋在实心体内部，看不见。
+        Builder builder = new Builder();
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                builder.put(x, 64, z, 0x808080);
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertEquals(6, mesh.faces(), "16×16 平板：顶/底 + 四条边界侧壁");
+
+        // UV 必须跨 16 个方块；若合并后仍写 0..1，大面会被拉成一块纯色。
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        float maxU = 0.0f;
+        float maxV = 0.0f;
+        for (int v = 0; v < mesh.faces() * 4; v++) {
+            int offset = v * LodVoxelMesher.VERTEX_STRIDE;
+            maxU = Math.max(maxU, buffer.getFloat(offset + 16));
+            maxV = Math.max(maxV, buffer.getFloat(offset + 20));
+        }
+        assertEquals(16.0f, maxU, 1.0e-4f);
+        assertEquals(16.0f, maxV, 1.0e-4f);
+    }
+
+    @Test
+    void downsampledQuadKeepsOneTexturePerLodCell() {
+        // 16×16 平板按 2 方块降采样 → 8×8 个 LOD 格。UV 必须跨 8 格（每格一张贴图），
+        // 而不是 16 个方块。按方块重复会让远处每个方块都缩成亚像素，mip 平均后糊成纯色；
+        // voxy 的 quad_util.glsl 也是按 LOD 格计 UV（quadSizeAddin = quadSize）。
+        Builder builder = new Builder();
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                builder.put(x, 64, z, 0x808080);
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 1);
+        assertEquals(6, mesh.faces(), "16×16 平板降采样：顶/底 + 四条边界侧壁");
+
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        float maxU = 0.0f;
+        float maxV = 0.0f;
+        for (int v = 0; v < mesh.faces() * 4; v++) {
+            int offset = v * LodVoxelMesher.VERTEX_STRIDE;
+            maxU = Math.max(maxU, buffer.getFloat(offset + 16));
+            maxV = Math.max(maxV, buffer.getFloat(offset + 20));
+        }
+        assertEquals(8.0f, maxU, 1.0e-4f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
+        assertEquals(8.0f, maxV, 1.0e-4f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
+    }
+
+    @Test
+    void downsamplingCoarsensGridAndKeepsSurface() {
+        // 4×4×4 实心块，按 2 方块降采样后变成 2×2×2 格；贪心合并后两者都是 6 片。
+        Builder builder = new Builder();
+        for (int y = 64; y < 68; y++) {
+            for (int z = 5; z < 9; z++) {
+                for (int x = 5; x < 9; x++) {
+                    builder.put(x, y, z, 0x808080);
+                }
+            }
+        }
+        LodVoxelMesher.Mesh full = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        LodVoxelMesher.Mesh half = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 1);
+        assertEquals(6, full.faces(), "全精度 4×4×4 实心：每面 1 片");
+        assertEquals(6, half.faces(), "2 方块降采样后：每面仍是 1 片");
+        // 降采样后的格宽是 2，顶点 x/z 必须落在偶数坐标上（5..9 会被扩成 4..10）。
+        ByteBuffer buffer = ByteBuffer.wrap(half.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        for (int v = 0; v < half.faces() * 4; v++) {
+            int offset = v * LodVoxelMesher.VERTEX_STRIDE;
+            assertEquals(0.0f, buffer.getFloat(offset) % 2.0f, 1.0e-4f);
+            assertEquals(0.0f, buffer.getFloat(offset + 8) % 2.0f, 1.0e-4f);
+        }
+    }
+
+    @Test
+    void undergroundCaveFacesArePruned() {
+        // 一整块 16×16×24 的实心地形：只有外表面。再在深处挖一个 4×4×4 的洞，
+        // 洞壁在远景里永远看不到，面数必须和不挖洞时完全一样。
+        Builder solid = new Builder();
+        for (int y = 40; y <= 63; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    solid.put(x, y, z, 0x808080);
+                }
+            }
+        }
+        Builder cave = new Builder();
+        for (int y = 40; y <= 63; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    boolean hole = x >= 6 && x < 10 && z >= 6 && z < 10 && y >= 40 && y < 44;
+                    if (!hole) {
+                        cave.put(x, y, z, 0x808080);
+                    }
+                }
+            }
+        }
+        LodVoxelMesher.Mesh solidMesh = LodVoxelMesher.mesh(solid.build(), 0, 0, 0, 0, 0);
+        LodVoxelMesher.Mesh caveMesh = LodVoxelMesher.mesh(cave.build(), 0, 0, 0, 0, 0);
+        assertEquals(solidMesh.faces(), caveMesh.faces(), "地下洞穴的洞壁不该产生任何面");
+    }
+}

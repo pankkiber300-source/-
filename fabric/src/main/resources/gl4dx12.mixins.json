@@ -1,0 +1,26 @@
+{
+    "required": true,
+    "package": "com.xgdt.dx12.mixin",
+    "compatibilityLevel": "JAVA_25",
+    "client": [
+        "PreferredGraphicsApiMixin",
+        "MinecraftRunTickMixin",
+        "GameRendererRenderScaleMixin",
+        "GuiRendererScissorClampMixin",
+        "GameRendererShaderPackMixin",
+        "CloudRendererShaderPackMixin",
+        "CameraFarPlaneMixin",
+        "SectionRenderDispatcherRtGeometryMixin",
+        "SectionOcclusionGraphVerticalMixin",
+        "SerializableChunkDataSaveMixin",
+        "KonkreteRenderUtilsMixin",
+        "GuiSetScreenMixin",
+        "OptionsListRowMixin",
+        "OptionsListHeaderMixin",
+        "SpriteContentsAccessor",
+        "TextureAtlasAccessor"
+    ],
+    "injectors": {
+        "defaultRequire": 1
+    }
+}

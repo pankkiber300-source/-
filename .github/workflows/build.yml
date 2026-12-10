@@ -1,0 +1,142 @@
+name: Build DX12 mod (MC 26.3)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native DLL (D3D12, MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # NVIDIA NGX headers + loader lib are fetched from the upstream project at
+      # build time instead of being stored in this repository.
+      - name: Fetch NGX SDK (headers + lib) from upstream
+        shell: bash
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/366862732/DirectXmod upstream
+          cd upstream
+          git sparse-checkout set DLSS/include DLSS/lib/Windows_x86_64/x64
+          cd ..
+          mv upstream/DLSS DLSS
+
+      - name: Configure + build
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          {
+            cmake -S native -B native/build -DJAVA_HOME="$JAVA_HOME" &&
+            cmake --build native/build --config Release --parallel
+          } 2>&1 | tee logs/native.log
+
+      - name: Collect DLL
+        shell: bash
+        run: |
+          mkdir -p out
+          find native/build -name dx12_mc.dll -exec cp {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dll
+          path: out/dx12_mc.dll
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-native
+          path: logs/
+
+  fabric:
+    name: Fabric jar
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dll
+          path: fabric/src/main/resources
+
+      - name: Gradle build
+        working-directory: fabric
+        run: |
+          set -o pipefail
+          mkdir -p ../logs
+          chmod +x gradlew
+          ./gradlew build -x test --no-daemon --stacktrace 2>&1 | tee ../logs/gradle.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: |
+            fabric/build/libs/*.jar
+            !fabric/build/libs/*-sources.jar
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-fabric
+          path: logs/
+
+  publish:
+    name: Publish logs + release
+    needs: [native, fabric]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - name: Push build logs to ci-results branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir res && cd res
+          git init -q -b ci-results
+          cp -r ../art/log-* . 2>/dev/null || true
+          {
+            echo "commit: ${{ github.sha }}"
+            echo "native: ${{ needs.native.result }}"
+            echo "fabric: ${{ needs.fabric.result }}"
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > status.txt
+          git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "results for ${{ github.sha }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" ci-results
+
+      - name: Update "latest" release with the jar
+        if: needs.fabric.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest art/jar/*.jar \
+            --target "${{ github.sha }}" \
+            --title "Latest build (MC 26.3)" \
+            --notes "Автосборка из ${{ github.sha }}. Положи jar в папку mods (Fabric 26.3 + Fabric API)." \
+            --prerelease

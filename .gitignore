@@ -1,0 +1,6 @@
+DLSS/
+upstream/
+**/build/
+**/.gradle/
+native/build/
+*.log

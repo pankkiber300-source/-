@@ -1,0 +1,901 @@
+package com.xgdt.dx12.lod;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 需要做与Voxy差不多的网格化，3D 体素 LOD 的核心。
+ * 
+ * 把一块区块的完整方块数据网格化成「只有暴露面」的三角面片。
+ *
+ * <p>这是 3D 体素 LOD 的核心：不再像高度场那样「一列一个高度、整列涂一种颜色」，
+ * 而是逐格判断六个方向有没有邻居，只画露在外面的面。于是房屋有屋顶和墙、树有树干和
+ * 树冠、悬崖有真实的竖直岩壁，而不会塌成一块实心色块。
+ *
+ * <p><b>贪心合并</b>：同一层、同一方向、同一种方块（名字 + 颜色 + 水体标记都相同）
+ * 的相邻面会合并成一个矩形 quad。Voxy 的远景之所以能铺得远，靠的就是这一步：
+ * 一整片 16×16 的草地顶面只发 1 个 quad，而不是 256 个。合并只改变顶点数量，
+ * 不改变几何形状；UV 按方块空间 0..格数 写入，像素着色器 {@code frac} 后仍然是
+ * 每方块一张贴图。
+ *
+ * <p><b>降采样</b>：{@code shift > 0} 时把 {@code 2^shift} 见方的一团方块压成一格，
+ * 只要团里有实心方块这一格就算实心，颜色取团里最上面那块。用于远处保持面数可控。
+ *
+ * <p><b>区块边界</b>：邻居在区块外时一律当成空气。相邻两块实心方块之间的面本来就埋在
+ * 实体内部看不见，多画一层不影响观感，却省掉了跨区块取邻居的复杂度。
+ *
+ * <p><b>纹理</b>：顶点带「LOD 格空间 UV」+「图集矩形」。UV 按 LOD 格重复（一格是
+ * {@code 2^shift} 个方块宽，UV 跨度就是格数，不是方块数），像素着色器里 {@code frac}
+ * 回落到单格，再乘图集矩形。这一点和 voxy 的 {@code getCornerUV} 一致：voxy 的
+ * {@code quadSizeAddin = faceSize.yw + quadSize - 1} 也是按 LOD 格计 UV，而不是按方块。
+ * 若按方块重复，远处每个方块一张 16px 贴图会缩到亚像素，被 mip 平均成一块纯色——
+ * 这正是远景发糊的主因；按格重复则整格共用一张贴图，远处仍能看出纹理层次。矩形取自 {@code LodRegionCache} 的每面 sprite（草地侧面/原木年轮各自
+ * 正确）；查不到时矩形为 0，着色器退回顶点色。
+ *
+ * <p>顶点格式：{@code float3 position + RGBA8 color + float2 uv + R16G16B16A16 rect}，
+ * 32 字节。
+ * 每个面 4 个顶点，索引由渲染端按 {@code 0,1,2, 0,2,3} 静态生成。
+ */
+public final class LodVoxelMesher {
+
+    /** 每顶点字节数：float3(12) + RGBA8(4) + float2(8) + 4×UNORM16(8) = 32。 */
+    public static final int VERTEX_STRIDE = 32;
+    /**
+     * 地下剪枝的深度余量（格）。一格低于四邻列最高实心格超过这么多，就认为它被
+     * 地表包住、永远看不见。留一点余量是为了不误伤贴着地表的结构（房屋地板、洞口）；
+     * 远景里 16 格以下的洞穴入口已经小于一个像素，多剪掉一层能显著减少面数。
+     */
+    private static final int PRUNE_DEPTH = 16;
+    /** 邻居区块数据不可用（不是空气）。边界格遇到它时保守当实心，避免刷一圈墙。 */
+    public static final int UNKNOWN_COLOR = Integer.MIN_VALUE;
+
+    private LodVoxelMesher() {
+    }
+
+    /**
+     * 建网结果：顶点字节（4 顶点 × 32B / 面）、总面数与不透明面数。
+     *
+     * <p>顶点缓冲按「不透明面在前、玻璃面在后」排列：渲染端先用不透明管线画
+     * {@code [0, opaqueFaces)}，高度场之后再用混合管线画剩下的玻璃面，避免玻璃写深度
+     * 把后面的地形挡掉。
+     */
+    public record Mesh(byte[] vertices, int faces, int opaqueFaces, int untexturedFaces) {
+        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0);
+        /** 区块数据不可用（未生成 / 未保存 / 读盘失败）。和「空气区块」不是一回事。 */
+        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0);
+
+        /** 玻璃面数。 */
+        public int glassFaces() {
+            return this.faces - this.opaqueFaces;
+        }
+    }
+
+    /** 顶点 alpha 标记：128/255 = 玻璃（半透明），0 = 水体，255 = 不透明。 */
+    public static final int GLASS_ALPHA = 128;
+
+    /**
+     * 网格化一块区块（无纹理，方块内 0..1 UV，兼容旧测试）。
+     */
+    public static Mesh mesh(LodRegionCache.VoxelChunk chunk, int chunkX, int chunkZ,
+                            int centerX, int centerZ, int shift) {
+        return mesh(chunk, chunkX, chunkZ, centerX, centerZ, shift, null);
+    }
+
+    /**
+     * 网格化一个「区域」：从一块区块推广到 {@code regionWidth} 方块见方的多区块拼块，
+     * 供远处 4×4 区块超级块使用。超块内部不再把区块边界当空气，块与块之间的面会被
+     * 正确剔除，面数比逐区块拼接更低。
+     */
+    public interface VoxelSource {
+        int minY();
+        int height();
+        int topY();
+        int color(int x, int y, int z);
+        String blockName(int x, int y, int z);
+
+        /**
+         * 边界采样：坐标可以落在本区块/超块之外（x/z 为 {@code -size..width+size-1}），
+         * 返回该处方块颜色，{@code -1} = 空气，{@link #UNKNOWN_COLOR} = 邻居数据不可用。
+         *
+         * <p>Voxy 的 {@code RenderDataFactory.acquireNeighborData} 也是这么干的：
+         * 区块边界上的面只有读到邻居的真实方块后才决定剔不剔除。只按「越界=实心」
+         * 会让贴着区块边界的墙整片消失。
+         */
+        default int borderColor(int x, int y, int z) {
+            // 没有邻居信息时按「实心」处理（旧的越界规则），只影响离线测试/兜底；
+            // 生产路径的 BorderedSource 会用 UNKNOWN_COLOR 表示数据不可用（按空气画）。
+            return 0x808080;
+        }
+
+        default String borderName(int x, int y, int z) {
+            return null;
+        }
+    }
+
+    /**
+     * 网格化一块区块，UV 映射到图集坐标。
+     *
+     * @param cache 提供方块名→图集 UV 矩形查询；{@code null} 时退化为方块内 0..1 UV
+     */
+    public static Mesh mesh(LodRegionCache.VoxelChunk chunk, int chunkX, int chunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache) {
+        return mesh((VoxelSource) chunk, 16, chunkX, chunkZ, centerX, centerZ, shift, cache, false);
+    }
+
+    /** 网格化一个多区块区域。{@code regionWidth} 是区域边长（方块）。 */
+    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache) {
+        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ, shift, cache, false);
+    }
+
+    /**
+     * 网格化一个区域；{@code far} 为远景超块时，树叶改用方块 MapColor 而不是
+     * 带 alpha 的 16px 贴图。远景超块一格 8/16 方块，树叶的镂空贴图在缩小时
+     * 没有 mipmap，会闪成一片噪点；用纯色树冠能消除混叠，观感更接近 Voxy 远景。
+     */
+    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache, boolean far) {
+        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ,
+            shift, cache, far, true);
+    }
+
+    /**
+     * @param prune 是否做地下格剪枝。内圈实时区块必须传 {@code false}：桥/高架
+     *              下面的地面列顶是桥面，会被误判成“被四邻包住的地下格”整片剪掉，
+     *              从桥下看就是一个透到天空的大洞。远景为了面数仍然剪枝。
+     */
+    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache, boolean far,
+                            boolean prune) {
+        int size = 1 << shift;
+        int cells = regionWidth >> shift;
+        int cellsY = chunk.height() >> shift;
+        int baseX = (baseChunkX << 4) - centerX;
+        int baseZ = (baseChunkZ << 4) - centerZ;
+        int minY = chunk.minY();
+        int topCell = Math.min(cellsY - 1, (chunk.topY() - minY) >> shift);
+
+        // 每列最高实心格（区块内坐标）。地下洞穴里那些「六面都朝空气、但从地表永远
+        // 看不到」的面是面数的大头：一个区块动辄上千片。若一格的高度低于四邻列的最高
+        // 实心格，说明它被四周的实心地形包住（悬崖面也满足这一点：更低那一侧的地表
+        // 就在它上方），四个侧面必然被邻居遮住，顶/底面也埋在地表之下，直接跳过。
+        int[] cellTops = new int[cells * cells];
+        Arrays.fill(cellTops, Integer.MIN_VALUE);
+        // 水面：每列「最高的一层水面」的世界 y / 颜色（不含空气）。水不进 grid，单独成层。
+        int[] waterTopY = new int[cells * cells];
+        int[] waterRgb = new int[cells * cells];
+        Arrays.fill(waterTopY, Integer.MIN_VALUE);
+        // 水下方块要往下扫：海床在几格~几十格水下面。找到第一块“非水实心”（地表/海床）
+        // 后只再往下看 WATER_SCAN_DEPTH 格就够——再深的就是地下含水层，不需要发水面。
+        final int waterScanDepth = 16;
+        // 水面只认「正上方是空气」的水方块：
+        //   - 码头/桥/看台这种悬空结构会先扫到结构本身，水在结构下方很深的位置，
+        //     不能像以前那样扫到第一块实心就停（否则水面永远找不到，结构下方
+        //     会直接透出天空）；
+        //   - 地下含水层上方是实心方块，不会被误当成水面，避免在洞里铺水。
+        // 水面搜索下界取海平面附近（cache 提供），既不漏掉水下的海面，也不会为
+        // 了找地下含水层一直扫到世界底部。水在 y=62（海平面 63）时要能扫到，
+        // 所以下界是 seaLevel-2；海平面以上的池塘/河流在扫到第一块实心前就会命中。
+        int waterFloorY = cache == null ? minY : cache.waterSurfaceFloorY();
+        // 悬空结构（看台/立交/桥）可能离水面几十格。往下找水最多看这么多格，
+        // 覆盖真实结构的同时避免高建筑列一路扫到 y=61（城市地图里会明显拖慢建网）。
+        final int maxOverhangScan = 96;
+        for (int cz = 0; cz < cells; cz++) {
+            for (int cx = 0; cx < cells; cx++) {
+                int best = Integer.MIN_VALUE;
+                int topWaterY = Integer.MIN_VALUE;
+                int topWaterRgb = -1;
+                for (int sz = 0; sz < size; sz++) {
+                    for (int sx = 0; sx < size; sx++) {
+                        int x = cx * size + sx;
+                        int z = cz * size + sz;
+                        boolean haveSolid = false;
+                        int solidY = Integer.MIN_VALUE;
+                        boolean haveWater = false;
+                        // 从 topY 往上（更低的 y）扫：prevAir 表示刚扫过的上方格是否空气。
+                        boolean prevAir = true;
+                        for (int y = chunk.topY(); y >= minY; y--) {
+                            int rgb = chunk.color(x, y, z);
+                            boolean air = rgb == -1;
+                            if (air) {
+                                // 空气：继续找下方的水和第一块实心。
+                            } else if (LodRegionCache.isWater(rgb)) {
+                                // 只有正上方是空气的水才是「水面」；水下的水格不算。
+                                if (!haveWater && prevAir && y >= waterFloorY) {
+                                    haveWater = true;
+                                    if (y > topWaterY) {
+                                        topWaterY = y;
+                                        topWaterRgb = rgb;
+                                    }
+                                    // 上面已经找到悬空结构（haveSolid），水面就是这层，
+                                    // 不必再往下找海床——本列的代表方块还是结构本身。
+                                    if (haveSolid) {
+                                        break;
+                                    }
+                                }
+                            } else if (!haveSolid) {
+                                haveSolid = true;
+                                solidY = y;
+                                best = Math.max(best, (y - minY) >> shift);
+                            }
+                            prevAir = air;
+                            if (haveSolid) {
+                                if (haveWater) {
+                                    // 先水后实心 = 海床：和旧版一样再往下看一小段
+                                    // （保证四邻 cellTops 的剪枝判断仍然有海床高度）。
+                                    if (y < solidY - waterScanDepth) {
+                                        break;
+                                    }
+                                } else if (y <= waterFloorY || y < solidY - maxOverhangScan) {
+                                    // 实心上方没有水面，且已经越过海平面/最大悬空搜索深度：
+                                    // 这是陆地列，再往下只有地下含水层，停。
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                int idx = cz * cells + cx;
+                cellTops[idx] = best;
+                waterTopY[idx] = topWaterY;
+                waterRgb[idx] = topWaterRgb;
+            }
+        }
+
+        // 1) 每格只取一次代表方块。key 高 32 位 = 方块名编号，低 32 位 = RGB
+        //    （含水体标记）；-1 = 空气。名字编号用来保证「同颜色不同方块」不会被
+        //    贪心合并到一起（否则石头和圆石可能共用一张贴图）。
+        //
+        //    x/z 两侧各多留一圈「边界格」，边界格从相邻区块/超块的真实数据取。
+        //    这样区块边界上的面只在邻居确实是实心时才剔除；以前水平越界一律当
+        //    实心，城市里贴着区块边界的墙会被整片剔掉，只剩楼板 —— 就是截图里
+        //    「一条条横板 + 天空洞」的来源。Voxy 用 acquireNeighborData 做的也是
+        //    这件事。
+        int gridW = cells + 2;
+        long[] grid = new long[gridW * gridW * cellsY];
+        Arrays.fill(grid, -1L);
+        // 透明格（玻璃/水）：它们对“邻居面是否要剔除”的判定和非透明格不同。
+        // 不透明墙贴着玻璃时必须继续画面（否则透过玻璃会直接看到虚空/天空）；
+        // 玻璃贴玻璃才互相剔除，避免一堵玻璃墙双面混合。
+        boolean[] transparent = new boolean[grid.length];
+        Map<String, Integer> nameIds = new HashMap<>();
+        List<String> idNames = new ArrayList<>();
+        boolean[] transparentScratch = new boolean[1];
+        for (int cy = 0; cy <= topCell; cy++) {
+            for (int cz = 0; cz < cells; cz++) {
+                for (int cx = 0; cx < cells; cx++) {
+                    long key = sampleCell(chunk, cx, cy, cz, size, minY,
+                        false, nameIds, idNames, transparentScratch);
+                    if (key == -1L) {
+                        continue;
+                    }
+                    int idx = cellIndex(cx, cy, cz, gridW);
+                    grid[idx] = key;
+                    transparent[idx] = transparentScratch[0];
+                }
+            }
+            // 四圈边界格；四个角格不会被任何面邻居查询用到，不填。
+            for (int cz = 0; cz < cells; cz++) {
+                fillBorderCell(grid, transparent, chunk, -1, cy, cz, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+                fillBorderCell(grid, transparent, chunk, cells, cy, cz, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+            }
+            for (int cx = 0; cx < cells; cx++) {
+                fillBorderCell(grid, transparent, chunk, cx, cy, -1, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+                fillBorderCell(grid, transparent, chunk, cx, cy, cells, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+            }
+        }
+
+        // 2) 标记被四邻列地表包住的地下格。邻居是否实心仍然按「团里有没有实心方块」
+        //    判断（和旧版一致），这样剪枝不会把原本被遮住的面重新露出来。
+        boolean[] pruned = new boolean[cells * cellsY * cells];
+        if (prune) {
+        for (int cy = 0; cy <= topCell; cy++) {
+            for (int cz = 0; cz < cells; cz++) {
+                for (int cx = 0; cx < cells; cx++) {
+                    int idx = (cy * cells + cz) * cells + cx;
+                    if (grid[cellIndex(cx, cy, cz, gridW)] == -1L) {
+                        continue;
+                    }
+                    // 关键：本列自己的地表层永远不能剪。街道/天井比四周楼顶低很多，
+                    // 只看四邻会把它当成「被包住的地下格」，把街面的顶面也剪掉，
+                    // 从高空看就是楼与楼之间一格格露天的洞（天空直接透出来）。
+                    int ownTop = cellTops[cz * cells + cx];
+                    if (ownTop == Integer.MIN_VALUE || cy >= ownTop) {
+                        continue;
+                    }
+                    int minTop = Integer.MAX_VALUE;
+                    if (cx > 0) {
+                        int t = cellTops[cz * cells + cx - 1];
+                        if (t != Integer.MIN_VALUE) {
+                            minTop = Math.min(minTop, t);
+                        }
+                    }
+                    if (cx + 1 < cells) {
+                        int t = cellTops[cz * cells + cx + 1];
+                        if (t != Integer.MIN_VALUE) {
+                            minTop = Math.min(minTop, t);
+                        }
+                    }
+                    if (cz > 0) {
+                        int t = cellTops[(cz - 1) * cells + cx];
+                        if (t != Integer.MIN_VALUE) {
+                            minTop = Math.min(minTop, t);
+                        }
+                    }
+                    if (cz + 1 < cells) {
+                        int t = cellTops[(cz + 1) * cells + cx];
+                        if (t != Integer.MIN_VALUE) {
+                            minTop = Math.min(minTop, t);
+                        }
+                    }
+                    // 只有「正上方也是实心格」的格子才真的埋在地下，才能剪。
+                    // 树/路灯/桥面/薄屋顶下面的地面虽然低于 ownTop，但正上方是
+                    // 空气，从上方或侧面看得见；以前只看四邻高度就把它剪掉，
+                    // 结果是地面顶面整片消失、直接透到天空（截图里楼与楼之间、
+                    // 高架旁边那种“虚空洞”）。
+                    if (cy + 1 >= cellsY
+                        || grid[cellIndex(cx, cy + 1, cz, gridW)] == -1L) {
+                        continue;
+                    }
+                    if (minTop != Integer.MAX_VALUE && cy < minTop - PRUNE_DEPTH) {
+                        pruned[idx] = true;
+                    }
+                }
+            }
+        }
+        }
+
+        Emitter opaqueOut = new Emitter();
+        Emitter glassOut = new Emitter();
+        // 探针统计：没有 sprite 矩形的面（真·没贴图），用于区分 mip 糊和缺 UV。
+        int untexturedFaces = 0;
+        long[] mask = new long[cells * cellsY];
+        // 六个方向分别做一次「切片 → 掩码 → 贪心矩形合并」。方向编号与
+        // Direction.ordinal() 一致：0=DOWN 1=UP 2=NORTH 3=SOUTH 4=WEST 5=EAST。
+        for (int dir = 0; dir < 6; dir++) {
+            int slices;
+            int w;
+            int h;
+            switch (dir) {
+                case 0, 1 -> {
+                    // 水平切片：i = x，j = z
+                    slices = cellsY;
+                    w = cells;
+                    h = cells;
+                }
+                case 2, 3 -> {
+                    // Z 方向切片：i = x，j = y
+                    slices = cells;
+                    w = cells;
+                    h = cellsY;
+                }
+                default -> {
+                    // X 方向切片：i = z，j = y
+                    slices = cells;
+                    w = cells;
+                    h = cellsY;
+                }
+            }
+            for (int s = 0; s < slices; s++) {
+                Arrays.fill(mask, 0, w * h, -1L);
+                // 3) 生成这一层的可见面掩码
+                for (int j = 0; j < h; j++) {
+                    for (int i = 0; i < w; i++) {
+                        int cx;
+                        int cy;
+                        int cz;
+                        switch (dir) {
+                            case 0, 1 -> {
+                                cx = i;
+                                cy = s;
+                                cz = j;
+                            }
+                            case 2, 3 -> {
+                                cx = i;
+                                cy = j;
+                                cz = s;
+                            }
+                            default -> {
+                                cx = s;
+                                cy = j;
+                                cz = i;
+                            }
+                        }
+                        int localIdx = (cy * cells + cz) * cells + cx;
+                        int gridIdx = cellIndex(cx, cy, cz, gridW);
+                        long key = grid[gridIdx];
+                        if (key == -1L || pruned[localIdx]) {
+                            continue;
+                        }
+                        int nx = cx;
+                        int ny = cy;
+                        int nz = cz;
+                        switch (dir) {
+                            case 0 -> ny--;
+                            case 1 -> ny++;
+                            case 2 -> nz--;
+                            case 3 -> nz++;
+                            case 4 -> nx--;
+                            default -> nx++;
+                        }
+                        // 区块/超级块的外侧边界面强制发出来，不做邻居剔除。
+                        //
+                        // 不同 LOD 档位（1/2/4/8 方块一格）的相邻网格是**分开建**的，
+                        // 粗档位的一格顶面在 cell 顶部、比细档位的实际方块顶面高出
+                        // 0..size-1 格。两侧都按“邻居格是实心”把共享侧壁剔掉，于是
+                        // 接缝处会留下一条 1~7 格高的竖缝 —— 斜着看就是能透到虚空的洞。
+                        // 强制把最外圈侧壁发出来，粗档位那面墙正好把这条缝盖住；当两侧
+                        // 地形等高时这面墙埋在实心体内部，看不见，不产生 z-fighting。
+                        boolean boundarySide = dir >= 2 && (
+                            (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
+                            || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1));
+                        if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY,
+                            boundarySide)) {
+                            continue;
+                        }
+                        mask[j * w + i] = key;
+                    }
+                }
+                // 4) 贪心合并：先向右找同 key 的连续宽度，再整行向下扩展高度，
+                //    最后把矩形覆盖的掩码清空。每个矩形只发 4 个顶点。
+                for (int j = 0; j < h; j++) {
+                    for (int i = 0; i < w; i++) {
+                        long key = mask[j * w + i];
+                        if (key == -1L) {
+                            continue;
+                        }
+                        int width = 1;
+                        while (i + width < w && mask[j * w + i + width] == key) {
+                            width++;
+                        }
+                        int height = 1;
+                        scan:
+                        while (j + height < h) {
+                            int row = (j + height) * w;
+                            for (int k = 0; k < width; k++) {
+                                if (mask[row + i + k] != key) {
+                                    break scan;
+                                }
+                            }
+                            height++;
+                        }
+                        for (int jj = 0; jj < height; jj++) {
+                            int row = (j + jj) * w;
+                            for (int k = 0; k < width; k++) {
+                                mask[row + i + k] = -1L;
+                            }
+                        }
+
+                        int cx;
+                        int cy;
+                        int cz;
+                        switch (dir) {
+                            case 0, 1 -> {
+                                cx = i;
+                                cy = s;
+                                cz = j;
+                            }
+                            case 2, 3 -> {
+                                cx = i;
+                                cy = j;
+                                cz = s;
+                            }
+                            default -> {
+                                cx = s;
+                                cy = j;
+                                cz = i;
+                            }
+                        }
+                        long cellKey = grid[cellIndex(cx, cy, cz, gridW)];
+                        int rgb = (int) cellKey;
+                        int nameId = (int) (cellKey >>> 32);
+                        String name = nameId == 0 ? null : idNames.get(nameId - 1);
+                        float[][] rects = cache == null ? null : cache.getSpriteUv(name);
+                        int[] tints = cache == null ? null : cache.getSpriteTint(name);
+                        float[] rect = pickRect(rects, dir);
+                        if (rect == null) {
+                            untexturedFaces++;
+                        }
+                        if (far && name != null && name.endsWith("leaves")) {
+                            rect = null;
+                            tints = null;
+                        }
+                        int color = faceColor(rect, tints, dir, rgb);
+                        boolean glass = isGlassName(name);
+                        boolean water = LodRegionCache.isWater(rgb);
+                        int alpha = glass ? GLASS_ALPHA : water ? 0 : 255;
+                        // 只有玻璃进透明段。水走不透明段：Voxy 的 LOD 水体也是直接用
+                        // 方块贴图（水贴图 alpha≈1）画的，所以海面是不透明的整片水面。
+                        // 之前把水放进透明段并固定 0.55 alpha，整片海会透出天空/星星，
+                        // 看起来就像“近处区块没了”。水体标记（alpha=0）仍然保留，
+                        // 像素着色器据此加菲涅尔天空色。
+                        Emitter out = glass ? glassOut : opaqueOut;
+                        // 几何跨度和 UV 跨度都按 LOD 格算：一格铺一张贴图。
+                        // 和 Voxy 的 quad_util.glsl 一致：uv 以「LOD 单位」为单位，
+                        // quadSizeAddin = faceSize + quadSize - 1，fragment 里 modf(uv)
+                        // 取整后每个 LOD 单元重复同一张 face 贴图（不是每个方块一张）。
+                        float spanU = width * (float) size;
+                        float spanV = height * (float) size;
+                        float u = width;
+                        float v = height;
+                        switch (dir) {
+                            case 0 -> { // DOWN
+                                float x0 = baseX + i * (float) size;
+                                float z0 = baseZ + j * (float) size;
+                                float y = minY + s * (float) size;
+                                emitFace(out, dir, x0, y, z0, x0 + spanU, y, z0 + spanV,
+                                    u, v, color, alpha, rect);
+                            }
+                            case 1 -> { // UP
+                                float x0 = baseX + i * (float) size;
+                                float z0 = baseZ + j * (float) size;
+                                float y = minY + (s + 1) * (float) size;
+                                emitFace(out, dir, x0, y, z0, x0 + spanU, y, z0 + spanV,
+                                    u, v, color, alpha, rect);
+                            }
+                            case 2 -> { // NORTH
+                                float x0 = baseX + i * (float) size;
+                                float y0 = minY + j * (float) size;
+                                float z = baseZ + s * (float) size;
+                                emitFace(out, dir, x0, y0, z, x0 + spanU, y0 + spanV, z,
+                                    u, v, color, alpha, rect);
+                            }
+                            case 3 -> { // SOUTH
+                                float x0 = baseX + i * (float) size;
+                                float y0 = minY + j * (float) size;
+                                float z = baseZ + (s + 1) * (float) size;
+                                emitFace(out, dir, x0, y0, z, x0 + spanU, y0 + spanV, z,
+                                    u, v, color, alpha, rect);
+                            }
+                            case 4 -> { // WEST
+                                float z0 = baseZ + i * (float) size;
+                                float y0 = minY + j * (float) size;
+                                float x = baseX + s * (float) size;
+                                emitFace(out, dir, x, y0, z0, x, y0 + spanV, z0 + spanU,
+                                    u, v, color, alpha, rect);
+                            }
+                            default -> { // EAST
+                                float z0 = baseZ + i * (float) size;
+                                float y0 = minY + j * (float) size;
+                                float x = baseX + (s + 1) * (float) size;
+                                emitFace(out, dir, x, y0, z0, x, y0 + spanV, z0 + spanU,
+                                    u, v, color, alpha, rect);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 5) 水面单独一层：海床已经作为普通方块进了 grid，这里只发水面顶面。
+        //    按 (水面 y, 颜色) 做 2D 贪心合并——平坦海面会合并成极少量大面，
+        //    面数远低于逐格发面。alpha=0 是水体标记，渲染端用透明管线 + 混合。
+        String waterName = "minecraft:water";
+        float[][] waterRects = cache == null ? null : cache.getSpriteUv(waterName);
+        int[] waterTints = cache == null ? null : cache.getSpriteTint(waterName);
+        float[] waterRect = pickRect(waterRects, 1);
+        int waterColor = faceColor(waterRect, waterTints, 1, 0x3F76E4);
+        boolean[] waterUsed = new boolean[cells * cells];
+        for (int cz = 0; cz < cells; cz++) {
+            for (int cx = 0; cx < cells; cx++) {
+                int start = cz * cells + cx;
+                if (waterUsed[start]) {
+                    continue;
+                }
+                int waterY = waterTopY[start];
+                if (waterY == Integer.MIN_VALUE) {
+                    continue;
+                }
+                int rgb = waterRgb[start];
+                int w = 1;
+                while (cx + w < cells) {
+                    int i = start + w;
+                    if (waterUsed[i] || waterTopY[i] != waterY || waterRgb[i] != rgb) {
+                        break;
+                    }
+                    w++;
+                }
+                int h = 1;
+                scan:
+                while (cz + h < cells) {
+                    for (int k = 0; k < w; k++) {
+                        int i = (cz + h) * cells + cx + k;
+                        if (waterUsed[i] || waterTopY[i] != waterY || waterRgb[i] != rgb) {
+                            break scan;
+                        }
+                    }
+                    h++;
+                }
+                for (int j = 0; j < h; j++) {
+                    for (int k = 0; k < w; k++) {
+                        waterUsed[(cz + j) * cells + cx + k] = true;
+                    }
+                }
+                float x0 = baseX + cx * (float) size;
+                float z0 = baseZ + cz * (float) size;
+                float x1 = x0 + w * (float) size;
+                float z1 = z0 + h * (float) size;
+                float y = waterY + 1.0f;
+                if (waterRect == null) {
+                    untexturedFaces++;
+                }
+                emitFace(glassOut, 1, x0, y, z0, x1, y, z1, w, h, waterColor, 0, waterRect);
+            }
+        }
+
+        int opaqueFaces = opaqueOut.faces;
+        int totalFaces = opaqueFaces + glassOut.faces;
+        if (totalFaces == 0) {
+            return Mesh.EMPTY;
+        }
+        int opaqueBytes = opaqueOut.vertex * VERTEX_STRIDE;
+        int glassBytes = glassOut.vertex * VERTEX_STRIDE;
+        byte[] vertices = new byte[opaqueBytes + glassBytes];
+        System.arraycopy(opaqueOut.out.array(), 0, vertices, 0, opaqueBytes);
+        System.arraycopy(glassOut.out.array(), 0, vertices, opaqueBytes, glassBytes);
+        return new Mesh(vertices, totalFaces, opaqueFaces, untexturedFaces);
+    }
+
+    /** 玻璃/玻璃板：和 {@link LodRegionCache} 的实心分类保持一致。 */
+    static boolean isGlassName(String name) {
+        return name != null && (name.endsWith("glass") || name.endsWith("glass_pane"));
+    }
+
+    /** 顶点缓冲 + 计数器。贪心合并后每个矩形 4 个顶点，索引由渲染端静态生成。 */
+    private static final class Emitter {
+        ByteBuffer out;
+        int vertex;
+        int faces;
+
+        Emitter() {
+            this.out = ByteBuffer.allocate(4096 * VERTEX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        void ensure(int vertices) {
+            while ((this.vertex + vertices) * VERTEX_STRIDE > this.out.capacity()) {
+                this.out = grow(this.out, this.out.capacity() * 2, this.vertex * VERTEX_STRIDE);
+            }
+        }
+    }
+
+    /** 邻居格是否实心；越界当空气（与旧版区块边界行为一致）。 */
+    /**
+     * 邻居格是否遮住当前面。
+     *
+     * <p>{@code grid} 在 x/z 两侧各有一圈边界格（见 {@link #cellIndex}），所以
+     * x/z 范围是 {@code -1..cells}，永远不会越界。边界格要么是邻居的真实方块，
+     * 要么是「未知→当实心」的哨兵，不再靠「越界=实心」一刀切。
+     */
+    private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
+                                    int x, int y, int z, int gridW, int cellsY,
+                                    boolean boundarySide) {
+        // 上下越界仍然是空气：否则最顶层的顶面会被当成「有邻居」裁掉。
+        if (y < 0 || y >= cellsY) {
+            return false;
+        }
+        // 区块/超级块最外圈的侧壁强制保留：不同 LOD 档位的网格是分开建的，
+        // 粗档位 cell 顶面比细档位实际顶面高 0..size-1 格，两侧都剔除就会
+        // 在接缝处露出 1~7 格高的虚空竖缝。详见发面处的注释。
+        if (boundarySide) {
+            return false;
+        }
+        int nIdx = cellIndex(x, y, z, gridW);
+        if (grid[nIdx] == -1L) {
+            return false;
+        }
+        // 邻居是玻璃/水（透明），当前面是不透明：必须保留这面墙，否则透过
+        // 玻璃会直接看到虚空。玻璃贴玻璃才互相剔除，避免双面混合。
+        if (transparent[nIdx] && !transparent[curIdx]) {
+            return false;
+        }
+        return true;
+    }
+
+    /** 边界格网格下标；cx/cz 从 -1 开始，内部整体偏移 1。 */
+    private static int cellIndex(int cx, int cy, int cz, int gridW) {
+        return (cy * gridW + (cz + 1)) * gridW + (cx + 1);
+    }
+
+    /**
+     * 采样一个 LOD 格的「代表方块」：这一团 {@code size³} 里最上面的实心方块。
+     * 降采样时用最上面那块，地形表面才不会因为取到地下泥土而整片刷成棕色。
+     *
+     * @param border {@code true} 时 x/z 可以落在本区块/超块之外，走
+     *               {@link VoxelSource#borderColor}
+     * @return {@code nameId<<32 | rgb}，空气返回 {@code -1L}
+     */
+    private static long sampleCell(VoxelSource source, int cx, int cy, int cz, int size,
+                                   int minY, boolean border, Map<String, Integer> nameIds,
+                                   List<String> idNames, boolean[] transparentOut) {
+        int x0 = cx * size;
+        int z0 = cz * size;
+        int y0 = minY + cy * size;
+        boolean unknown = false;
+        for (int y = y0 + size - 1; y >= y0; y--) {
+            for (int z = z0; z < z0 + size; z++) {
+                for (int x = x0; x < x0 + size; x++) {
+                    int rgb = border ? source.borderColor(x, y, z) : source.color(x, y, z);
+                    if (rgb == UNKNOWN_COLOR) {
+                        unknown = true;
+                        continue;
+                    }
+                    if (rgb < 0) {
+                        continue;
+                    }
+                    // 水不参与“每列代表方块”：水单独成一层水面，海床/水下地形才能
+                    // 真正进网格。否则水下的石头/沙会被水盖掉，透过半透明水面只能
+                    // 看到天空（这就是之前“水直接透视”的原因）。Voxy 也是这样把
+                    // 水下方块正常建进 section 的。
+                    if (LodRegionCache.isWater(rgb)) {
+                        continue;
+                    }
+                    String name = border
+                        ? source.borderName(x, y, z) : source.blockName(x, y, z);
+                    int nameId = 0;
+                    if (name != null) {
+                        Integer id = nameIds.get(name);
+                        if (id == null) {
+                            id = idNames.size() + 1;
+                            nameIds.put(name, id);
+                            idNames.add(name);
+                        }
+                        nameId = id;
+                    }
+                    transparentOut[0] = isGlassName(name) || LodRegionCache.isWater(rgb);
+                    return ((long) nameId << 32) | (rgb & 0xFFFFFFFFL);
+                }
+            }
+        }
+        if (unknown) {
+            // 邻居数据不可用（区块未落盘 / 未探索）：当空气处理，把边界面画出来。
+            // 当实心会直接剔掉这一面，城市里就是一块块露天的洞；当空气最多只是
+            // 在真正的边缘多画一层背面（从内侧看不见），比露虚空安全。
+            transparentOut[0] = false;
+            return -1L;
+        }
+        return -1L;
+    }
+
+    /** 填一个边界格（x/z 越界，由 {@link VoxelSource#borderColor} 解析邻居）。 */
+    private static void fillBorderCell(long[] grid, boolean[] transparent, VoxelSource source,
+                                       int cx, int cy, int cz, int size, int minY, int gridW,
+                                       Map<String, Integer> nameIds, List<String> idNames,
+                                       boolean[] transparentScratch) {
+        long key = sampleCell(source, cx, cy, cz, size, minY,
+            true, nameIds, idNames, transparentScratch);
+        if (key == -1L) {
+            return;
+        }
+        int idx = cellIndex(cx, cy, cz, gridW);
+        grid[idx] = key;
+        transparent[idx] = transparentScratch[0];
+    }
+
+    /**
+     * 发一个矩形面。{@code (x0,y0,z0)..(x1,y1,z1)} 是矩形包围盒，其中法线方向的两个
+     * 端点相等；{@code u/v} 是 LOD 格空间 UV 的跨度（格数，不是方块数）。
+     *
+     * <p>顶点顺序沿用旧版逐格发面的顺序，只是把 size 换成了合并后的 u/v，保证
+     * 三角形绕序、UV 朝向、图集矩形都和以前完全一致。
+     */
+    private static void emitFace(Emitter e, int dir,
+                                 float x0, float y0, float z0,
+                                 float x1, float y1, float z1,
+                                 float u, float v, int color, int alpha, float[] rect) {
+        e.ensure(4);
+        int o = e.vertex;
+        switch (dir) {
+            case 0 -> { // DOWN
+                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z0, color, alpha, u, 0, rect);
+                putAtlas(e.out, o + 2, x1, y0, z1, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y0, z1, color, alpha, 0, v, rect);
+            }
+            case 1 -> { // UP
+                putAtlas(e.out, o, x0, y1, z0, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z1, color, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y1, z0, color, alpha, u, 0, rect);
+            }
+            case 2 -> { // NORTH
+                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z0, color, alpha, u, 0, rect);
+                putAtlas(e.out, o + 2, x1, y1, z0, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y1, z0, color, alpha, 0, v, rect);
+            }
+            case 3 -> { // SOUTH
+                putAtlas(e.out, o, x0, y0, z1, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z1, color, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y0, z1, color, alpha, u, 0, rect);
+            }
+            case 4 -> { // WEST
+                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z0, color, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x0, y1, z1, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y0, z1, color, alpha, u, 0, rect);
+            }
+            default -> { // EAST
+                putAtlas(e.out, o, x1, y0, z0, color, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z1, color, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y1, z0, color, alpha, u, 0, rect);
+            }
+        }
+        e.vertex += 4;
+        e.faces++;
+    }
+
+    // ------------------------------------------------------------------
+    // UV 映射工具
+    // ------------------------------------------------------------------
+
+    /** 取某方向（{@code Direction.ordinal()}）的图集 UV 矩形；缺失返回 {@code null}。 */
+    private static float[] pickRect(float[][] rects, int ordinal) {
+        if (rects == null || ordinal < 0 || ordinal >= rects.length) {
+            return null;
+        }
+        return rects[ordinal];
+    }
+
+    /**
+     * 一个面的顶点色：有图集矩形时写「生物群系染色值」（白 = 不染色，着色器乘 1），
+     * 没有贴图时退回方块自己的 MapColor 兜底。
+     */
+    private static int faceColor(float[] rect, int[] tints, int ordinal, int base) {
+        if (rect == null) {
+            return base;
+        }
+        if (tints == null || ordinal < 0 || ordinal >= tints.length) {
+            return 0xFFFFFF;
+        }
+        return tints[ordinal];
+    }
+
+    /** 把 0..1 的图集 UV 写成 UNORM16（缺失视为 0，着色器据此退回顶点色）。 */
+    private static int unorm16(float[] rect, int index) {
+        if (rect == null) {
+            return 0;
+        }
+        float value = Math.max(0f, Math.min(1f, rect[index]));
+        return Math.round(value * 65535f);
+    }
+
+    private static ByteBuffer grow(ByteBuffer buffer, int capacity, int used) {
+        ByteBuffer bigger = ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN);
+        System.arraycopy(buffer.array(), 0, bigger.array(), 0, used);
+        return bigger;
+    }
+
+    /**
+     * 写一个 32B 顶点：position + color + LOD 格空间 uv + 图集矩形（4×UNORM16）。
+     *
+     * <p>uv 是「LOD 格空间」坐标（一个 LOD 格 1.0，整面 {@code 0..格数}），像素着色器
+     * {@code frac} 之后再用矩形还原到图集里那一格。
+     */
+    private static void putAtlas(ByteBuffer buffer, int vertex, float x, float y, float z,
+                                 int rgb, int alpha, float u, float v, float[] rect) {
+        int offset = vertex * VERTEX_STRIDE;
+        buffer.putFloat(offset, x);
+        buffer.putFloat(offset + 4, y);
+        buffer.putFloat(offset + 8, z);
+        int r = (rgb >> 16) & 0xFF;
+        int g = (rgb >> 8) & 0xFF;
+        int b = rgb & 0xFF;
+        buffer.putInt(offset + 12, r | (g << 8) | (b << 16) | ((alpha & 0xFF) << 24));
+        buffer.putFloat(offset + 16, u);
+        buffer.putFloat(offset + 20, v);
+        buffer.putShort(offset + 24, (short) unorm16(rect, 0));
+        buffer.putShort(offset + 26, (short) unorm16(rect, 1));
+        buffer.putShort(offset + 28, (short) unorm16(rect, 2));
+        buffer.putShort(offset + 30, (short) unorm16(rect, 3));
+    }
+}
