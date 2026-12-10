@@ -106,6 +106,12 @@ jobs:
             [ -n "$names" ] && javap -public -cp "$jar" $names >> $out 2>&1 || true
           done
           wc -l $out
+          mc=$(grep '^CP ' ../logs/classpath.txt | cut -c4- | grep 'minecraft-merged' | head -1)
+          allcp=$(grep '^CP ' ../logs/classpath.txt | cut -c4- | paste -sd:)
+          javap -p -cp "$allcp" $(cat ../ci/javap-classes.txt) > ../logs/mc-classes.txt 2>&1 || true
+          javap -p -c -cp "$allcp" $(cat ../ci/javap-code.txt) > ../logs/mc-code.txt 2>&1 || true
+          # all class names in the game jar, for lookups
+          unzip -Z1 "$mc" | grep '\.class$' > ../logs/mc-index.txt || true
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,8 @@
+com.mojang.renderpearl.backend.vulkan.VulkanBackend
+com.mojang.renderpearl.backend.opengl.GlBackend
+com.mojang.renderpearl.frontend.FrontendGpuDevice
+com.mojang.renderpearl.frontend.FrontendRenderPipeline
+com.mojang.renderpearl.frontend.shaders.PipelineBuilder
+com.mojang.renderpearl.frontend.FrontendGpuSurface
+com.mojang.blaze3d.platform.Window
+net.minecraft.client.PreferredGraphicsApi
