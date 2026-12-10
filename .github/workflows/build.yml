@@ -2,14 +2,14 @@ name: Build DX12 mod (MC 26.3)
 
 on:
   push:
-    branches: [main]
+    branches: [dx12-mod]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build
+  group: dx12-build
   cancel-in-progress: true
 
 jobs:
@@ -111,12 +111,12 @@ jobs:
         with:
           path: art
 
-      - name: Push build logs to ci-results branch
+      - name: Push build logs to dx12-ci-results branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir res && cd res
-          git init -q -b ci-results
+          git init -q -b dx12-ci-results
           cp -r ../art/log-* . 2>/dev/null || true
           {
             echo "commit: ${{ github.sha }}"
@@ -126,7 +126,7 @@ jobs:
           } > status.txt
           git add -A
           git -c user.name=ci -c user.email=ci@localhost commit -qm "results for ${{ github.sha }}"
-          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" ci-results
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" dx12-ci-results
 
       - name: Update "latest" release with the jar
         if: needs.fabric.result == 'success'
@@ -134,8 +134,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest art/jar/*.jar \
+          gh release delete dx12-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create dx12-latest art/jar/*.jar \
             --target "${{ github.sha }}" \
             --title "Latest build (MC 26.3)" \
             --notes "Автосборка из ${{ github.sha }}. Положи jar в папку mods (Fabric 26.3 + Fabric API)." \
