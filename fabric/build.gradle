@@ -98,3 +98,11 @@ jar {
         rename { "${it}_${project.base.archivesName.get()}"}
     }
 }
+
+// Diagnostics: dump the compile classpath so CI can inspect the game's API.
+tasks.register('printCompileClasspath') {
+    def cp = configurations.compileClasspath
+    doLast {
+        cp.files.each { println "CP " + it.absolutePath }
+    }
+}
