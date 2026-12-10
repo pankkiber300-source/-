@@ -97,11 +97,11 @@ jobs:
           out=../logs/api.txt; : > $out
           grep '^CP ' ../logs/classpath.txt | cut -c4- | while read -r jar; do
             case "$jar" in *.jar) ;; *) continue;; esac
-            classes=$(unzip -Z1 "$jar" 2>/dev/null | grep -E '^(com/mojang/(blaze3d|renderpearl)|net/minecraft/client/(PreferredGraphicsApi|Options|gui/screens/options)|org/lwjgl/glfw/GLFW\.class)' | grep '\.class$' | grep -v 'package-info')
+            classes=$(unzip -Z1 "$jar" 2>/dev/null | grep -E '^(com/mojang/(blaze3d|renderpearl)|net/minecraft/client/(PreferredGraphicsApi|Options|gui/screens/options)|org/lwjgl/glfw/GLFW\.class)' | grep '\.class$' | grep -v 'package-info' || true)
             [ -z "$classes" ] && continue
             echo "##### JAR $jar" >> $out
             echo "$classes" >> $out
-            names=$(echo "$classes" | grep -E '^com/mojang/(blaze3d|renderpearl)|PreferredGraphicsApi' | sed 's/\.class$//; s#/#.#g')
+            names=$(echo "$classes" | grep -E '^com/mojang/(blaze3d|renderpearl)|PreferredGraphicsApi|lwjgl/sdl/SDLVideo' | sed 's/\.class$//; s#/#.#g' || true)
             [ -n "$names" ] && javap -public -cp "$jar" $names >> $out 2>&1 || true
           done
           wc -l $out
