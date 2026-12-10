@@ -74,6 +74,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+          cache: gradle
 
       - uses: actions/download-artifact@v4
         with:
