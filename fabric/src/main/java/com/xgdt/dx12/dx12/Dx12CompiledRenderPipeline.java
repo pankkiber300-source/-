@@ -1,108 +1,87 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
-import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import java.util.ArrayList;
-import java.util.HashSet;
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import java.util.List;
-import java.util.Set;
+import java.util.function.LongSupplier;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 
 /**
- * DX12 编译后的渲染管线：持有一条 {@link RenderPipeline} 对应的原生
- * {@code Dx12Pipeline*}（已含 D3DCompile 字节码 + root signature + PSO）。
- * 由 {@link Dx12Device#precompilePipeline} 创建，{@link Dx12Device#clearPipelineCache}
- * 统一销毁。
- *
- * bindings 不再在编译期固化，而是由 {@link #buildBindings()} 从
- * {@link RenderPipeline#getBindGroupLayouts()} + shader modules 动态推导，
- * 与官方 Blaze3D 的 BindGroupLayout 体系保持一致。
+ * A D3D12 graphics pipeline. The normal variant is created eagerly; the
+ * Y-flipped variant (used for offscreen GUI atlas passes) is created lazily
+ * from the same shader data.
  */
 @Environment(EnvType.CLIENT)
-public final class Dx12CompiledRenderPipeline implements CompiledRenderPipeline, AutoCloseable {
-    private final RenderPipeline info;
-    private final long handle;                 // native Dx12Pipeline*
-    private final Dx12IntermediaryShaderModule vertexShader;  // 用于 buildBindings() 推导
-    private final Dx12IntermediaryShaderModule fragmentShader; // 用于 buildBindings() 推导
-    private final String vertexHlsl;
-    private final String fragmentHlsl;
-    /** P59：bindings 在管线生命周期内恒定，缓存以避免每帧重复构建（含 stream/集合分配）。 */
-    private volatile List<Dx12BindGroupEntry> cachedBindings;
+public final class Dx12CompiledRenderPipeline implements BackendRenderPipeline {
+    private final String name;
+    private final long handle;
+    private final LongSupplier flipYFactory;
+    private final List<Dx12BindGroupEntry> bindings;
+    private final int[] vertexStrides;
+    private final boolean hasDepthState;
+    private long flipYHandle;
+    private boolean flipYTried;
+    private boolean closed;
 
-    public Dx12CompiledRenderPipeline(RenderPipeline info, long handle,
-        Dx12IntermediaryShaderModule vertexShader,
-        Dx12IntermediaryShaderModule fragmentShader,
-        String vertexHlsl, String fragmentHlsl) {
-        this.info = info;
+    public Dx12CompiledRenderPipeline(String name, long handle, LongSupplier flipYFactory,
+        List<Dx12BindGroupEntry> bindings, int[] vertexStrides, boolean hasDepthState) {
+        this.name = name;
         this.handle = handle;
-        this.vertexShader = vertexShader;
-        this.fragmentShader = fragmentShader;
-        this.vertexHlsl = vertexHlsl;
-        this.fragmentHlsl = fragmentHlsl;
+        this.flipYFactory = flipYFactory;
+        this.bindings = bindings;
+        this.vertexStrides = vertexStrides;
+        this.hasDepthState = hasDepthState;
     }
 
-    public RenderPipeline info() {
-        return this.info;
+    public String name() {
+        return this.name;
     }
 
-    public long handle() {
-        return this.handle;
+    /** Native handle for the requested variant, or 0 if it could not be created. */
+    public long handleFor(boolean flipY) {
+        if (!flipY) {
+            return this.handle;
+        }
+        if (!this.flipYTried) {
+            this.flipYTried = true;
+            this.flipYHandle = this.flipYFactory.getAsLong();
+        }
+        return this.flipYHandle;
     }
 
-    /**
-     * 从 pipeline info 的 BindGroupLayout + shader modules 动态推导绑定条目列表，
-     * 逻辑镜像 {@link Dx12ShaderCompiler#addToBindGroup}。
-     */
+    public boolean isValid() {
+        return this.handle != 0 && !this.closed;
+    }
+
     public List<Dx12BindGroupEntry> buildBindings() {
-        List<Dx12BindGroupEntry> cached = this.cachedBindings;
-        if (cached != null) {
-            return cached;
-        }
-        List<BindGroupLayout.UniformDescription> allUniforms =
-            BindGroupLayout.flattenUniforms(this.info.getBindGroupLayouts());
-        List<String> allSamplers =
-            BindGroupLayout.flattenSamplers(this.info.getBindGroupLayouts());
-        Set<String> allNames = new HashSet<>();
-        allUniforms.forEach(u -> allNames.add(u.name()));
-        allNames.addAll(allSamplers);
+        return this.bindings;
+    }
 
-        List<Dx12BindGroupEntry> entries = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (Dx12IntermediaryShaderModule shader : List.of(vertexShader, fragmentShader)) {
-            for (Dx12IntermediaryShaderModule.SpvUniformBuffer buf : shader.uniformBuffers()) {
-                String name = buf.name();
-                if (!allNames.contains(name) || !seen.add(name)) continue;
-                entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER, name, null));
-            }
-            for (Dx12IntermediaryShaderModule.SpvSampler sampler : shader.samplers()) {
-                String name = sampler.name();
-                if (!allNames.contains(name) || !seen.add(name)) continue;
-                BindGroupLayout.UniformDescription utbDesc = allUniforms.stream()
-                    .filter(d -> d.name().equals(name)).findFirst().orElse(null);
-                if (utbDesc != null) {
-                    entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.TEXEL_BUFFER, name,
-                        utbDesc.gpuFormat()));
-                } else {
-                    entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.SAMPLED_IMAGE, name, null));
-                }
-            }
-        }
-        List<Dx12BindGroupEntry> result = List.copyOf(entries);
-        this.cachedBindings = result;
-        return result;
+    public boolean hasDepthState() {
+        return this.hasDepthState;
+    }
+
+    /** Vertex stride for a slot, or 0 if the slot is not used by this pipeline. */
+    public int vertexStride(int slot) {
+        return slot >= 0 && slot < this.vertexStrides.length ? this.vertexStrides[slot] : 0;
     }
 
     @Override
-    public boolean isValid() {
-        return this.handle != 0;
+    public boolean isClosed() {
+        return this.closed;
     }
 
     @Override
     public void close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
         if (this.handle != 0) {
             Dx12Native.dx12DestroyPipeline(this.handle);
+        }
+        if (this.flipYHandle != 0) {
+            Dx12Native.dx12DestroyPipeline(this.flipYHandle);
         }
     }
 }

@@ -14,7 +14,7 @@ import net.fabricmc.api.Environment;
  * address 0=REPEAT/1=CLAMP_TO_EDGE, filter 0=NEAREST/1=LINEAR.
  */
 @Environment(EnvType.CLIENT)
-public class Dx12GpuSampler extends GpuSampler {
+public class Dx12GpuSampler implements GpuSampler {
     private final long handle;
     private final AddressMode addressModeU;
     private final AddressMode addressModeV;
@@ -82,5 +82,10 @@ public class Dx12GpuSampler extends GpuSampler {
         }
         this.closed = true;
         Dx12Native.dx12DestroyResource(this.handle);
+    }
+
+    @Override
+    public boolean isClosed() {
+        return this.closed;
     }
 }

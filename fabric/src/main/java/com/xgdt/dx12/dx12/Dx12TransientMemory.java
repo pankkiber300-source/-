@@ -130,14 +130,14 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public GpuBufferSlice.MappedView allocateStaging(long size, long alignment,
-        @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+        int usage, long minimumAllocation, long elementSize) {
         long offset = allocateInStagingBlock(size, alignment);
         return this.stagingBlock.map(offset, size, false, true);
     }
 
     @Override
     public GpuBufferSlice allocateGpu(long size, long alignment,
-        @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+        int usage, long minimumAllocation, long elementSize) {
         Dx12GpuBuffer buffer = new Dx12GpuBuffer(usage | GpuBuffer.USAGE_COPY_DST, size);
         this.register(buffer);
         return buffer.slice();
@@ -145,7 +145,7 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public GpuBufferSlice.MappedView allocateGpuMapped(long size, long alignment,
-        @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+        int usage, long minimumAllocation, long elementSize) {
         // 镜像 VulkanTransientMemory.allocateGpuMapped：在 ring buffer 当前路中分配，
         // 超过BLOCK_SIZE时自动切换到下一路（rotate）。
         // 与 MappableRingBuffer 语义对齐：每帧 rotate() 后切换到新路径，旧路径供 GPU 读取。
@@ -164,7 +164,7 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public GpuBufferSlice uploadStaging(List<ByteBuffer> data, long alignment,
-        @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+        int usage, long minimumAllocation, long elementSize) {
         // P54：不再为每次上传新建 DEFAULT 目标缓冲 + UPLOAD staging 缓冲，而是直接把
         // 数据写进本帧的 512KB UPLOAD 块，返回块内切片供调用方做一次 CopyBufferRegion。
         // 官方 VulkanCommandEncoder.writeToBuffer 同样只做「staging -> 目标」一次拷贝。
@@ -190,7 +190,7 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public GpuBufferSlice uploadGpu(List<ByteBuffer> data, long alignment,
-        @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+        int usage, long minimumAllocation, long elementSize) {
         long total = 0;
         for (ByteBuffer buffer : data) {
             total += buffer.remaining();
@@ -200,7 +200,7 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public List<GpuBufferSlice> multiUploadStaging(List<ByteBuffer> data,
-        long alignment, @GpuBuffer.Usage int usage) {
+        long alignment, int usage) {
         if (data.isEmpty()) {
             return List.of();
         }
@@ -224,7 +224,7 @@ public class Dx12TransientMemory implements TransientMemory {
 
     @Override
     public List<GpuBufferSlice> multiUploadGpu(List<ByteBuffer> data,
-        long alignment, @GpuBuffer.Usage int usage) {
+        long alignment, int usage) {
         return this.multiUpload(data, usage);
     }
 

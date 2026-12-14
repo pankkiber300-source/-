@@ -9,14 +9,17 @@ import net.fabricmc.api.Environment;
  * D3D12-backed {@link GpuTextureView} (an SRV over a {@link Dx12GpuTexture}).
  */
 @Environment(EnvType.CLIENT)
-public class Dx12GpuTextureView extends GpuTextureView {
+public class Dx12GpuTextureView implements GpuTextureView {
+    private final GpuTexture texture;
+    private final int mipLevels;
     private long handle;
     private boolean closed;
     /** P3b：本 view 的 base mip（render pass 绑 RTV 时须用，图集逐级上传 mip）。 */
     private final int baseMip;
 
     public Dx12GpuTextureView(GpuTexture texture, int baseMipLevel, int mipLevels) {
-        super(texture, baseMipLevel, mipLevels);
+        this.texture = texture;
+        this.mipLevels = mipLevels;
         this.baseMip = baseMipLevel;
         Dx12GpuTexture dx12Texture = (Dx12GpuTexture) texture;
         // 镜像 VulkanGpuTextureView：构造时注册 view 引用，close() 时 removeViews
@@ -48,6 +51,31 @@ public class Dx12GpuTextureView extends GpuTextureView {
         ((Dx12GpuTexture) this.texture()).removeViews();
         Dx12Native.dx12DestroyResource(this.handle);
         this.handle = 0L;
+    }
+
+    @Override
+    public GpuTexture texture() {
+        return this.texture;
+    }
+
+    @Override
+    public int baseMipLevel() {
+        return this.baseMip;
+    }
+
+    @Override
+    public int mipLevels() {
+        return this.mipLevels;
+    }
+
+    @Override
+    public int getWidth(int mip) {
+        return this.texture.getWidth(mip + this.baseMip);
+    }
+
+    @Override
+    public int getHeight(int mip) {
+        return this.texture.getHeight(mip + this.baseMip);
     }
 
     @Override

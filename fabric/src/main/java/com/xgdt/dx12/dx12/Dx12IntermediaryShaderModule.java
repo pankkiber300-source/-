@@ -64,6 +64,12 @@ public record Dx12IntermediaryShaderModule(
      */
     public static Dx12IntermediaryShaderModule createFromSpirv(String filename, ByteBuffer spirv)
         throws ShaderCompileException {
+        return createFromSpirv(filename, spirv, true);
+    }
+
+    /** @param flattenOutputs rewrite stage output locations to 0..n-1 (legacy behaviour) */
+    public static Dx12IntermediaryShaderModule createFromSpirv(String filename, ByteBuffer spirv,
+        boolean flattenOutputs) throws ShaderCompileException {
         List<SpvUniformBuffer> uniformBuffers = new ArrayList<>();
         List<SpvSampler> samplers = new ArrayList<>();
         List<SpvVariable> outputs = new ArrayList<>();
@@ -143,8 +149,10 @@ public record Dx12IntermediaryShaderModule(
             }
         }
         IntBuffer spvAsIntBuffer = spirv.asIntBuffer();
-        for (int i = 0; i < outputs.size(); ++i) {
-            spvAsIntBuffer.put(outputs.get(i).locationOffset(), i);
+        if (flattenOutputs) {
+            for (int i = 0; i < outputs.size(); ++i) {
+                spvAsIntBuffer.put(outputs.get(i).locationOffset(), i);
+            }
         }
         return new Dx12IntermediaryShaderModule(filename, spirv, uniformBuffers, samplers, outputs, inputs);
     }

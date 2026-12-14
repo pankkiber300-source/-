@@ -1,5 +1,7 @@
 package com.xgdt.dx12.dx12;
 
+import com.mojang.renderpearl.backend.common.BaseGpuBuffer;
+
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import java.nio.ByteBuffer;
@@ -16,11 +18,11 @@ import net.fabricmc.api.Environment;
  * the persistently mapped memory.
  */
 @Environment(EnvType.CLIENT)
-public class Dx12GpuBuffer extends GpuBuffer {
+public class Dx12GpuBuffer extends BaseGpuBuffer {
     private final long handle;
     private boolean closed;
 
-    public Dx12GpuBuffer(@Usage int usage, long size) {
+    public Dx12GpuBuffer(int usage, long size) {
         super(usage, size);
         this.handle = Dx12Native.dx12CreateBuffer(usage, size);
         if (this.handle == 0) {

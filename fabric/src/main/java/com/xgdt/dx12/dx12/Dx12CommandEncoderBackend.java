@@ -287,7 +287,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             }
         }
 
-        RenderPass.RenderArea area = descriptor.renderArea;
+        RenderPass.RenderArea area = descriptor.renderArea();
         int x = 0, y = 0, w = 0, h = 0;
         if (area != null) {
             x = area.x();
@@ -408,7 +408,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor,
-        GpuTexture depthTexture, double clearDepth, int regionX, int regionY,
+        GpuTexture depthTexture, double clearDepth, int mipLevel, int regionX, int regionY,
         int regionWidth, int regionHeight) {
         // P33：确保命令列表已打开
         this.ensureListOpen();

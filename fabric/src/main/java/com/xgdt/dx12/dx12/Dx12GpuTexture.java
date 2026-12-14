@@ -1,5 +1,7 @@
 package com.xgdt.dx12.dx12;
 
+import com.mojang.renderpearl.backend.common.BaseGpuTexture;
+
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import net.fabricmc.api.EnvType;
@@ -12,13 +14,13 @@ import net.fabricmc.api.Environment;
  * committed D3D12 texture resource and returns a handle ({@code Dx12Object*}).
  */
 @Environment(EnvType.CLIENT)
-public class Dx12GpuTexture extends GpuTexture {
+public class Dx12GpuTexture extends BaseGpuTexture {
     private final long handle;
     private boolean closed;
     /** View 计数器（镜像 VulkanGpuTexture.views）。close() 时若 view=0 则入延迟销毁。 */
     private int views = 0;
 
-    public Dx12GpuTexture(@Usage int usage, String label, GpuFormat format, int width,
+    public Dx12GpuTexture(int usage, String label, GpuFormat format, int width,
         int height, int depthOrLayers, int mipLevels) {
         super(usage, label, format, width, height, depthOrLayers, mipLevels);
         this.handle = Dx12Native.dx12CreateTexture(usage, format.ordinal(), width, height,
