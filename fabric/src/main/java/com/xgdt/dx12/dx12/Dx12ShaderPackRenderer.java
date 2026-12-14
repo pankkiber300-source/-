@@ -996,9 +996,9 @@ public final class Dx12ShaderPackRenderer {
         buffer.putFloat(base + 84, sky == null ? 0.0f : sky.starBrightness);
         buffer.putFloat(base + 88, sky == null ? 1.0f : sky.rainBrightness);
         buffer.putFloat(base + 92, sky == null ? 0.0f : sky.skybox.ordinal());
-        putArgb(buffer, base + 96, sky == null ? 0 : sky.skyColor,
+        putArgb(buffer, base + 96, sky == null ? 0 : packRgb(sky.skyColor),
             sky == null ? 0.0f : sky.endFlashIntensity);
-        putArgb(buffer, base + 112, sky == null ? 0 : sky.sunriseAndSunsetColor, 1.0f);
+        putArgb(buffer, base + 112, sky == null ? 0 : packRgb(sky.sunriseAndSunsetColor), 1.0f);
 
         // Misc：视距 / 云层高度 / 月亮角 / 星空角
         buffer.putFloat(base + 128, camera == null ? 256.0f : camera.depthFar);
@@ -1081,18 +1081,18 @@ public final class Dx12ShaderPackRenderer {
         if (entity.isLiving) {
             if (entity.isDeadOrDying) {
                 float duration = Math.min(entity.deathTime, 20.0f);
-                bobStack.mulPose(Axis.ZP.rotationDegrees(40.0f - 8000.0f / (duration + 200.0f)));
+                mulRot(bobStack, Axis.ZP.rotationDegrees(40.0f - 8000.0f / (duration + 200.0f)));
             }
             float hurt = entity.hurtTime;
             if (hurt >= 0.0f) {
                 hurt /= Math.max(1, entity.hurtDuration);
                 hurt = Mth.sin(hurt * hurt * hurt * hurt * (float) Math.PI);
                 float hurtDir = entity.hurtDir;
-                bobStack.mulPose(Axis.YP.rotationDegrees(-hurtDir));
+                mulRot(bobStack, Axis.YP.rotationDegrees(-hurtDir));
                 float tilt = (float) ((double) (-hurt) * 14.0
                     * renderState.optionsRenderState.damageTiltStrength);
-                bobStack.mulPose(Axis.ZP.rotationDegrees(tilt));
-                bobStack.mulPose(Axis.YP.rotationDegrees(hurtDir));
+                mulRot(bobStack, Axis.ZP.rotationDegrees(tilt));
+                mulRot(bobStack, Axis.YP.rotationDegrees(hurtDir));
             }
         }
 
@@ -1104,8 +1104,8 @@ public final class Dx12ShaderPackRenderer {
                 Mth.sin(walk * (float) Math.PI) * bob * 0.5f,
                 -Math.abs(Mth.cos(walk * (float) Math.PI) * bob),
                 0.0f);
-            bobStack.mulPose(Axis.ZP.rotationDegrees(Mth.sin(walk * (float) Math.PI) * bob * 3.0f));
-            bobStack.mulPose(Axis.XP.rotationDegrees(
+            mulRot(bobStack, Axis.ZP.rotationDegrees(Mth.sin(walk * (float) Math.PI) * bob * 3.0f));
+            mulRot(bobStack, Axis.XP.rotationDegrees(
                 Math.abs(Mth.cos(walk * (float) Math.PI - 0.2f) * bob) * 5.0f));
         }
 
@@ -1418,5 +1418,20 @@ public final class Dx12ShaderPackRenderer {
             this.view.close();
             this.texture.close();
         }
+    }
+
+    private static int packRgb(org.joml.Vector3fc c) {
+        int r = Math.max(0, Math.min(255, Math.round(c.x() * 255.0f)));
+        int g = Math.max(0, Math.min(255, Math.round(c.y() * 255.0f)));
+        int b = Math.max(0, Math.min(255, Math.round(c.z() * 255.0f)));
+        return (r << 16) | (g << 8) | b;
+    }
+
+    private static int packRgb(org.joml.Vector4fc c) {
+        return packRgb(new org.joml.Vector3f(c.x(), c.y(), c.z()));
+    }
+
+    private static void mulRot(PoseStack stack, org.joml.Quaternionfc rotation) {
+        stack.mulPose(new org.joml.Matrix4f().rotation(rotation));
     }
 }

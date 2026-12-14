@@ -116,8 +116,6 @@ public class Dx12Device implements GpuDeviceBackend {
     @Nullable
     private Dx12ShaderCompiler glslCompiler;
     /** 默认 ShaderSource（createDevice 传入的官方 shader 管理器）；precompile/getOrCompilePipeline 用。 */
-    @Nullable
-    private final ShaderSource defaultShaderSource;
 
     public Dx12Device() {
         String probe = Dx12Native.dx12CreateDevice();
@@ -149,7 +147,6 @@ public class Dx12Device implements GpuDeviceBackend {
         return new Dx12GpuSampler(addressModeU, addressModeV, minFilter, magFilter, maxAnisotropy, maxLod);
     }
 
-    @Override
     public GpuTexture createTexture(@Nullable Supplier<String> label, int usage,
         GpuFormat format, int width, int height, int depthOrLayers, int mipLevels) {
         String name = label == null ? "" : label.get();
@@ -215,7 +212,7 @@ public class Dx12Device implements GpuDeviceBackend {
 
     @Override
     public GpuSurfaceBackend createSurface(long windowHandle, BooleanSupplier vsyncSupplier) {
-        long props = SDLVideo.SDL_GetWindowProperties(windowHandle);
+        int props = SDLVideo.SDL_GetWindowProperties(windowHandle);
         long hwnd = SDLProperties.SDL_GetPointerProperty(props, SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
         if (hwnd == 0) {
             throw new IllegalStateException("SDL returned no Win32 HWND for window " + windowHandle);

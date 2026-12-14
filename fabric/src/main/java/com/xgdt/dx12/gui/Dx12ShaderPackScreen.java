@@ -459,7 +459,10 @@ public class Dx12ShaderPackScreen extends Screen {
                 Files.createDirectories(this.manager.directory());
             } catch (Exception ignored) {
             }
-            Util.getPlatform().openPath(this.manager.directory());
+            try {
+                new ProcessBuilder("explorer.exe", this.manager.directory().toAbsolutePath().toString()).start();
+            } catch (Exception ignored) {
+            }
             return true;
         }
 

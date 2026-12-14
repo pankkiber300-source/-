@@ -3874,7 +3874,7 @@ public final class Dx12LodRenderer {
         buffer.putFloat(offset + 92, 0.0f);
 
         SkyRenderState sky = levelState == null ? null : levelState.skyRenderState;
-        int skyColor = sky == null ? 0x8090C0 : sky.skyColor;
+        int skyColor = sky == null ? 0x8090C0 : packRgb(sky.skyColor);
         // 雾色优先用原版这一帧算好的 camera.fogData.color：它已经把生物群系雾色、
         // 日出日落的橙红混色都算进去了。只取 sky.skyColor 的话，日落时天空是橙的、
         // 远景雾是蓝灰的，地平线上会出现一条硬邦邦的色带（截图里那道橙色/蓝灰分界）。
@@ -3938,7 +3938,7 @@ public final class Dx12LodRenderer {
             return Math.min(1.0f, Math.max(MIN_BRIGHTNESS, lightmap.skyFactor));
         }
         SkyRenderState sky = levelState == null ? null : levelState.skyRenderState;
-        int skyColor = sky == null ? 0x8090C0 : sky.skyColor;
+        int skyColor = sky == null ? 0x8090C0 : packRgb(sky.skyColor);
         float r = ((skyColor >> 16) & 0xFF) / 255.0f;
         float g = ((skyColor >> 8) & 0xFF) / 255.0f;
         float b = (skyColor & 0xFF) / 255.0f;
@@ -4576,5 +4576,16 @@ public final class Dx12LodRenderer {
             }
             this.indexCapacity = 0;
         }
+    }
+
+    private static int packRgb(org.joml.Vector3fc c) {
+        int r = Math.max(0, Math.min(255, Math.round(c.x() * 255.0f)));
+        int g = Math.max(0, Math.min(255, Math.round(c.y() * 255.0f)));
+        int b = Math.max(0, Math.min(255, Math.round(c.z() * 255.0f)));
+        return (r << 16) | (g << 8) | b;
+    }
+
+    private static int packRgb(org.joml.Vector4fc c) {
+        return packRgb(new org.joml.Vector3f(c.x(), c.y(), c.z()));
     }
 }
