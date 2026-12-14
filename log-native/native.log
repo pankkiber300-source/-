@@ -1,0 +1,47 @@
+-- Building for: Visual Studio 18 2026
+-- The CXX compiler identification is MSVC 19.52.37029.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Configuring done (13.4s)
+-- Generating done (0.0s)
+-- Build files have been written to: D:/a/-/-/native/build
+MSBuild version 18.12.3-1.26559.12+8df097b6f for .NET Framework
+
+  1>Checking Build System
+  Building Custom Rule D:/a/-/-/native/CMakeLists.txt
+  dx12_descriptor_allocator.cpp
+  dx12_device.cpp
+D:\a\-\-\native\src\dx12_device.cpp(506,29): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(509,29): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(672,36): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(1770,25): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(3233,34): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(4338,19): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+D:\a\-\-\native\src\dx12_device.cpp(5439,36): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+  ngx_dlss.cpp
+  ngx_dlss_render.cpp
+  xess_render.cpp
+  dx12_raytracing.cpp
+  dx12_rt_scene.cpp
+  dx12_async_executor.cpp
+  dx12_async_bundle.cpp
+  dx12_async_descriptor.cpp
+  dx12_async_fence.cpp
+  jni_bridge.cpp
+D:\a\-\-\native\src\jni_bridge.cpp(44,32): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+  jni_bridge_p3.cpp
+  jni_bridge_p4.cpp
+  dx12_surface.cpp
+D:\a\-\-\native\src\dx12_surface.cpp(839,34): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [D:\a\-\-\native\build\dx12_mc.vcxproj]
+  jni_bridge_p5.cpp
+  jni_bridge_p6.cpp
+  jni_bridge_p33.cpp
+  jni_bridge_p68.cpp
+  jni_bridge_p69.cpp
+  Generating Code...
+     Creating library D:/a/-/-/native/build/Release/dx12_mc.lib and object D:/a/-/-/native/build/Release/dx12_mc.exp
+  dx12_mc.vcxproj -> D:\a\-\-\native\build\bin\Release\dx12_mc.dll
+  Building Custom Rule D:/a/-/-/native/CMakeLists.txt
